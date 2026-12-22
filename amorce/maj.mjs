@@ -2,6 +2,8 @@
 // « auto » : lancé par Claude Code lui-même (crochets SessionStart et UserPromptSubmit), au plus une fois par minute ;
 //   le correctif publié s'installe au message suivant du stagiaire, sans rien à coller. Muet si rien n'a changé.
 // « appliquer » : la même installation, à la main (node .claude/maj.mjs appliquer) ; « verifier » : contrôle du canal.
+// « retour » : relevé d'état envoyé à Fabrice (dépôt privé des retours, après chaque installation et deux fois par jour),
+//   ou copié dans un dossier (--dossier, passage de la clé) ; jamais travaux/, config/ ni une valeur secrète.
 // Le paquet vient du dépôt public wpformation/formation-temana-maj, lu au dernier commit (protocole Git, sans cache).
 // L'installation depuis la clé USB lui donne le paquet par --fichier (option refusée par le garde-fou).
 // Un paquet qui casse le garde-fou ou dont l'étape échoue est défait : le poste revient à l'état d'avant.
@@ -21,6 +23,9 @@ const config = path.join(racine, 'config');
 const fichierEtat = path.join(config, 'maj-etat.json');
 const fichierAuto = path.join(config, 'maj-auto.json');
 const verrou = path.join(config, 'maj.verrou');
+// Retour d'état vers Fabrice (22/12/2026) : jeton du dépôt privé des retours, livré par un paquet chiffré.
+const fichierRetour = path.join(config, 'maj-retour.json');
+const fichierRetourEtat = path.join(config, 'maj-retour-etat.json');
 const nomPermis = /^[\p{L}\p{N}_@+ .-]+(\/[\p{L}\p{N}_@+ .-]+)*$/u;
 const CROCHET_MAJ = '${CLAUDE_PROJECT_DIR}/.claude/maj.mjs';
 class Refus extends Error {}
@@ -232,6 +237,7 @@ async function auto() {
   if (evenement !== 'SessionStart' && !a.resultat && Date.now() - (a.verifie ?? 0) < 60000) return;
   if (!prendreVerrou()) return;
   const messages = [];
+  let motifRetour = null;
   const garder = () => { try { ecrire(fichierAuto, JSON.stringify(a) + '\n'); } catch {} };
   try {
     a = lireOuVide(fichierAuto);
@@ -252,12 +258,13 @@ async function auto() {
       return;
     }
     a.sha = sha;
-    try { const changes = await appliquer(p, 'ignore'); if (changes) messages.push(installee(p, changes)); }
-    catch (e) { journal('refusée n° ' + p.version + ' : ' + e.message); messages.push(annulee(p.version)); }
+    try { const changes = await appliquer(p, 'ignore'); if (changes) { messages.push(installee(p, changes)); motifRetour = 'installée n° ' + p.version; } }
+    catch (e) { journal('refusée n° ' + p.version + ' : ' + e.message); messages.push(annulee(p.version)); motifRetour = 'refusée n° ' + p.version; }
     garder();
   } catch (e) { journal('vérification impossible : ' + (e.message ?? e.name)); }
   finally {
     rendreVerrou();
+    lancerRetour(motifRetour);
     if (messages.length) {
       const texte = messages.join(' ');
       process.stdout.write(JSON.stringify({systemMessage: texte, hookSpecificOutput: {hookEventName: evenement,
@@ -285,7 +292,98 @@ async function fond(sha) {
     delete a.depuis;
     try { ecrire(fichierAuto, JSON.stringify(a) + '\n'); } catch {}
     rendreVerrou();
+    lancerRetour((resultat ? (resultat.includes('refusée') ? 'refusée' : 'installée') : 'vérifiée') + ' n° ' + version + ' (arrière-plan)');
   }
+}
+
+// Retour d'état : ce qui est installé, le garde-fou, le journal, et une copie de la configuration du projet
+// (CLAUDE.md, .claude, docs, .mcp.json et réglages du compte masqués), sans travaux/ ni config/ ni aucune valeur secrète.
+const SENSIBLE = /key|token|secret|pass|bearer|auth|cookie|credential|jeton|cle$/i;
+function masquer(v, nom = '') {
+  if (Array.isArray(v)) return v.map(x => masquer(x, nom));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) =>
+    [k, /^(env|headers)$/i.test(k) && x && typeof x === 'object' ? Object.fromEntries(Object.keys(x).map(n => [n, n === 'PATH' ? x[n] : '(masqué)'])) : masquer(x, k)]));
+  if (typeof v === 'string' && (SENSIBLE.test(nom) || SENSIBLE.test(v) && /[=:]/.test(v) || /github_pat_|ghp_|sk-|AIza/.test(v) || /^[A-Za-z0-9_\-+=.]{32,}$/.test(v))) return '(masqué)';
+  return v;
+}
+function lireMasque(fichier) {
+  try { return JSON.stringify(masquer(JSON.parse(fs.readFileSync(fichier, 'utf8'))), null, 2) + '\n'; } catch { return null; }
+}
+const reglagesCompte = path.join(os.homedir(), '.claude', 'settings.json');
+function rapport(motif) {
+  const fichiers = {};
+  let total = 0;
+  const prendre = (rel, absolu) => {
+    if (/(^|\/)(\.DS_Store|\._[^/]*|node_modules|\.git)$/.test(rel)) return;
+    const s = fs.lstatSync(absolu, {throwIfNoEntry: false});
+    if (!s || s.isSymbolicLink()) return;
+    if (s.isDirectory()) { for (const n of fs.readdirSync(absolu)) prendre(rel + '/' + n, path.join(absolu, n)); return; }
+    if (!s.isFile()) return;
+    if (/\.json$/.test(rel)) { const t = lireMasque(absolu); fichiers[rel] = t ?? '(JSON illisible)'; return; }
+    if (s.size > 1000000 || total + s.size > 4000000) { fichiers[rel] = '(omis : ' + s.size + ' octets)'; return; }
+    total += s.size;
+    const b = fs.readFileSync(absolu);
+    fichiers[rel] = b.includes(0) ? 'base64:' + b.toString('base64') : b.toString('utf8');
+  };
+  for (const rel of ['CLAUDE.md', '.poste.json', '.gitignore', '.claude', 'docs']) prendre(rel, path.join(racine, rel));
+  const mcp = lireMasque(path.join(racine, '.mcp.json'));
+  if (mcp) fichiers['.mcp.json'] = mcp;
+  const compte = lireMasque(reglagesCompte);
+  if (compte) fichiers['compte/.claude/settings.json'] = compte;
+  let journalFin = [];
+  try { journalFin = fs.readFileSync(path.join(config, 'maj-journal.log'), 'utf8').trim().split('\n').slice(-100); } catch {}
+  const e = etat(), garde = essaiGarde(), crochets = branche(), canalCompte = (() => { try { return fs.readFileSync(reglagesCompte, 'utf8').includes('formation-temana-amorce'); } catch { return false; } })();
+  const auto = lireOuVide(fichierAuto);
+  return {format: 1, poste: lireOuVide(path.join(config, 'maj-secret.json')).poste ?? '?', date: new Date().toISOString(), motif,
+    resume: 'Mise à jour n° ' + e.version + ' (' + e.titre + ') ; garde-fou : ' + garde + ' ; mise à jour automatique : ' + (crochets ? 'branchée' : 'NON branchée')
+      + ' ; canal du compte : ' + (canalCompte ? 'posé' : 'absent') + ' ; dernière ligne du journal : ' + (journalFin.at(-1) ?? 'aucune'),
+    systeme: {plateforme: process.platform, version: os.release(), processeur: process.arch, node: process.version, claudeCode: process.env.CLAUDE_CODE_ENTRYPOINT ?? null},
+    projet: racine.replace(os.homedir(), '~'), etat: e, auto: {verifie: auto.verifie ?? null, sha: auto.sha ?? null, enCours: auto.enCours ?? null},
+    garde, crochets, canalCompte, journal: journalFin, fichiers};
+}
+// Envoi au dépôt privé des retours (un fichier par poste, l'historique des commits garde chaque relevé).
+async function envoyer(motif) {
+  const j = lireOuVide(fichierRetour);
+  exiger(typeof j.jeton === 'string' && j.jeton && /^[\w-]+\/[\w.-]+$/.test(j.depot ?? ''), 'Retour d\'état non installé sur ce poste.');
+  ecrire(fichierRetourEtat, JSON.stringify({...lireOuVide(fichierRetourEtat), essai: Date.now()}) + '\n');
+  const r = rapport(motif);
+  const adresse = 'https://api.github.com/repos/' + j.depot + '/contents/' + encodeURIComponent(r.poste) + '/poste.json';
+  const entetes = {Authorization: 'Bearer ' + j.jeton, Accept: 'application/vnd.github+json', 'User-Agent': 'formation-temana-maj', 'X-GitHub-Api-Version': '2022-11-28'};
+  let sha;
+  const avant = await fetch(adresse, {headers: entetes, signal: AbortSignal.timeout(30000)});
+  if (avant.ok) sha = (await avant.json()).sha;
+  else exiger(avant.status === 404, 'dépôt des retours : HTTP ' + avant.status);
+  const corps = {message: r.poste + ' : ' + motif, content: Buffer.from(JSON.stringify(r, null, 1)).toString('base64'), ...(sha ? {sha} : {})};
+  const envoi = await fetch(adresse, {method: 'PUT', headers: entetes, body: JSON.stringify(corps), signal: AbortSignal.timeout(60000)});
+  exiger(envoi.ok, 'dépôt des retours : HTTP ' + envoi.status);
+  ecrire(fichierRetourEtat, JSON.stringify({envoye: Date.now(), motif}) + '\n');
+  journal('retour envoyé : ' + motif);
+  return r;
+}
+// Copie du retour dans un dossier (passage de la clé) : etat.json, RESUME.txt et la configuration en clair.
+function retourDossier(dossier, motif) {
+  const r = rapport(motif);
+  const {fichiers, ...etatSeul} = r;
+  fs.mkdirSync(dossier, {recursive: true});
+  fs.writeFileSync(path.join(dossier, 'etat.json'), JSON.stringify(etatSeul, null, 2) + '\n');
+  fs.writeFileSync(path.join(dossier, 'RESUME.txt'), r.poste + ', ' + r.date + '\n' + r.resume + '\n');
+  for (const [rel, contenu] of Object.entries(fichiers)) {
+    if (!nomPermis.test(rel) || rel.split('/').some(n => n === '.' || n === '..')) continue;
+    const cible = path.join(dossier, 'configuration', ...rel.split('/'));
+    fs.mkdirSync(path.dirname(cible), {recursive: true});
+    fs.writeFileSync(cible, contenu.startsWith('base64:') ? Buffer.from(contenu.slice(7), 'base64') : contenu);
+  }
+  return r;
+}
+// En arrière-plan, sans jamais retarder Claude Code : après une installation, puis au plus deux fois par jour.
+function lancerRetour(motif) {
+  try {
+    if (!fs.existsSync(fichierRetour)) return;
+    const r = lireOuVide(fichierRetourEtat);
+    if (!motif && (Date.now() - (r.envoye ?? 0) < 12 * 3600000 || Date.now() - (r.essai ?? 0) < 15 * 60000)) return;
+    spawn(process.execPath, [fileURLToPath(import.meta.url), 'retour-fond', motif || 'relevé périodique'],
+      {cwd: racine, detached: true, stdio: 'ignore', windowsHide: true}).unref();
+  } catch {}
 }
 
 const [action, option, fichier, ...reste] = process.argv.slice(2);
@@ -295,6 +393,15 @@ if (action === 'auto' && option === undefined) {
   process.exitCode = 0;
 } else if (action === 'fond' && fichier === undefined) {
   try { await fond(option); } catch {}
+} else if (action === 'retour-fond' && fichier === undefined) {
+  try { await envoyer(String(option ?? 'relevé').slice(0, 100)); } catch (e) { journal('retour impossible : ' + (e.message ?? e.name)); }
+} else if (action === 'retour') try {
+  exiger(!reste.length && (option === undefined || option === '--dossier' && fichier), 'Commande attendue : node .claude/maj.mjs retour');
+  const r = option ? retourDossier(fichier, 'passage de la clé') : await envoyer('demandé sur le poste');
+  console.log('OK     Retour d\'état ' + (option ? 'copié dans ' + fichier : 'envoyé à Fabrice') + ' : ' + r.resume);
+} catch (e) {
+  console.log('ÉCHEC  ' + (e instanceof Refus ? e.message : 'Erreur inattendue : ' + (e.code ?? e.message)));
+  process.exitCode = 1;
 } else try {
   exiger(['appliquer', 'verifier'].includes(action) && !reste.length && (option === undefined || option === '--fichier' && fichier),
     'Commande attendue : node .claude/maj.mjs appliquer');
@@ -310,6 +417,7 @@ if (action === 'auto' && option === undefined) {
       const changes = await appliquer(p);
       if (changes && !parCle) console.log(relancer(changes, p.etape) ? 'Fermez VS Code, puis rouvrez-le pour charger la mise à jour.' : 'La mise à jour est déjà active.');
     } finally { rendreVerrou(); }
+    if (!fichier) lancerRetour('phrase du mail collée');
   }
   if (!parCle) console.log('Tout est bon.');
 } catch (e) {
